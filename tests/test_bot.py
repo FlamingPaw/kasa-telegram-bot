@@ -12,7 +12,7 @@ from telegram import Bot, Update
 from telegram.ext import CallbackContext
 from telegram.request import HTTPXRequest
 
-from kasa_bot import PlugBot, Request, Settings, connected_plug, serve
+from kasa_bot import PlugBot, Settings, connected_plug, serve
 
 
 def update(number, data):
@@ -91,6 +91,12 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.context = Mock(spec=CallbackContext)
         self.stop = threading.Event()
 
+    async def press(self, controller, data, number=1):
+        await controller.button(
+            Update.de_json(update(number, data), self.bot), self.context
+        )
+        return self.bot.answer_callback_query.await_args.kwargs
+
     @asynccontextmanager
     async def running(self, controller):
         task = asyncio.create_task(controller.run(self.bot))
@@ -113,7 +119,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         durations = [self.settings.buttons[key] for key in buttons]
         calls = []
         started, release, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
-        real_sleep = asyncio.sleep
+        clock = Mock(return_value=100.0)
 
         async def turn_on():
             calls.append("on")
@@ -127,7 +133,8 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
         async def fast_timer(seconds):
             calls.append(seconds)
-            await real_sleep(0)
+            clock.return_value += seconds
+            await asyncio.sleep(0)
 
         self.plug.turn_on.side_effect = turn_on
         self.plug.turn_off.side_effect = turn_off
@@ -142,16 +149,25 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                         [update(i + 1, buttons[i]) for i in range(start, start + 100)]
                     )
                 api.batches.put_nowait([update(202, "/start"), update(203, "/status")])
+                wait = 0
                 for position in range(1, count + 1):
                     answer = await api.answers.get()
                     self.assertEqual(answer["callback_query_id"], str(position))
                     self.assertIn(f"position {position}.", answer["text"])
+                    if wait < 60:
+                        self.assertIn(f"~{wait}s.", answer["text"])
+                    else:
+                        self.assertIn(f"~{wait // 60}m {wait % 60}s.", answer["text"])
+                    wait += durations[position - 1]
                 for _ in range(2):
                     reply = await api.replies.get()
                     self.assertIn("200/512 waiting", reply["text"])
                 self.assertEqual(calls, ["off", "on"])
 
-                with patch("kasa_bot.asyncio.sleep", fast_timer):
+                with (
+                    patch("kasa_bot.monotonic", clock),
+                    patch("kasa_bot.sleep", fast_timer),
+                ):
                     release.set()
                     await finished.wait()
                 self.assertEqual(
@@ -170,15 +186,96 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 await task
         self.plug.disconnect.assert_awaited_once()
 
+    async def test_queue_wait_uses_remaining_time_and_excludes_rejected_work(self):
+        self.settings.queue_size = 1
+        controller = PlugBot(self.settings, self.plug, self.stop)
+        active = asyncio.Event()
+        self.bot.edit_message_text.side_effect = lambda **kwargs: active.set()
+        with patch("kasa_bot.monotonic", return_value=100.0) as clock:
+            async with self.running(controller):
+                await self.press(controller, "button_3")
+                await asyncio.wait_for(active.wait(), 1)
+                clock.return_value += 3.25
+                answer = await self.press(controller, "button_2")
+                self.assertIn("~7s", answer["text"])
+                self.assertIn(
+                    "Queue full", (await self.press(controller, "button_3"))["text"]
+                )
+                self.assertIn("~12s", controller.status())
+        self.assertEqual(controller.wait_seconds(), 0)
+
+    async def test_reject_mode_covers_both_waiting_and_running_timers(self):
+        self.settings.timer_mode = "reject"
+        controller = PlugBot(self.settings, self.plug, self.stop)
+        active = asyncio.Event()
+        self.plug.turn_on.side_effect = active.set
+        await self.press(controller, "button_1")
+        self.assertTrue((await self.press(controller, "button_2"))["show_alert"])
+        async with self.running(controller):
+            await asyncio.wait_for(active.wait(), 1)
+            answer = await self.press(controller, "button_3")
+            self.assertIn("Busy", answer["text"])
+            self.assertTrue(controller.requests.empty())
+        self.plug.turn_on.assert_awaited_once()
+        self.plug.turn_off.assert_awaited_once()
+
+    async def test_extend_mode_keeps_one_activation_and_never_shortens_it(self):
+        self.settings.timer_mode = "extend"
+        controller = PlugBot(self.settings, self.plug, self.stop)
+        await self.press(controller, "button_1")
+        await self.press(controller, "button_2")
+        self.assertEqual(controller.requests.qsize(), 1)
+        clock = Mock(return_value=100.0)
+        sleeps = []
+
+        async def timer(seconds):
+            sleeps.append(seconds)
+            if len(sleeps) == 1:
+                clock.return_value = 103.0
+                await self.press(controller, "button_3", 2)
+                await self.press(controller, "button_1", 3)
+                self.assertEqual(controller.wait_seconds(), 10)
+                clock.return_value = 105.0
+            else:
+                clock.return_value += seconds
+
+        with patch("kasa_bot.monotonic", clock), patch("kasa_bot.sleep", timer):
+            async with self.running(controller):
+                await asyncio.wait_for(controller.requests.join(), 1)
+        self.assertEqual(sleeps, [5, 8])
+        self.assertEqual(controller.total_seconds, 13)
+        self.plug.turn_on.assert_awaited_once()
+        self.plug.turn_off.assert_awaited_once()
+
+    async def test_extend_during_slow_switch_on_uses_the_longest_press(self):
+        self.settings.timer_mode = "extend"
+        controller = PlugBot(self.settings, self.plug, self.stop)
+        starting, release = asyncio.Event(), asyncio.Event()
+
+        async def slow_on():
+            starting.set()
+            await release.wait()
+
+        self.plug.turn_on.side_effect = slow_on
+        await self.press(controller, "button_1")
+        async with self.running(controller):
+            await asyncio.wait_for(starting.wait(), 1)
+            await self.press(controller, "button_3")
+            answer = await self.press(controller, "button_2")
+            self.assertIn("10s", answer["text"])
+            self.assertTrue(controller.requests.empty())
+            release.set()
+            await asyncio.sleep(0)
+            self.assertEqual(controller.wait_seconds(), 10)
+        self.plug.turn_off.assert_awaited_once()
+
     async def test_full_queue_and_stale_buttons_are_answered_without_extra_work(self):
         self.settings.queue_size = 1
         controller = PlugBot(self.settings, self.plug, self.stop)
         for i, data in enumerate(
             ["button_1", "button_2", "webcam-photo", "invalid", "status"], 1
         ):
-            await controller.button(
-                Update.de_json(update(i, data), self.bot), self.context
-            )
+            await self.press(controller, data, i)
         answers = self.bot.answer_callback_query.await_args_list
         self.assertEqual(len(answers), 5)
         self.assertIn("Queue full", answers[1].kwargs["text"])
@@ -197,8 +294,9 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
         self.plug.turn_on.side_effect = turn_on
         self.plug.turn_off.side_effect = [KasaException("busy"), None, None]
-        for user in ["first", "second"]:
-            controller.requests.put_nowait(Request(1, 2, user, 1))
+        self.settings.buttons["button_1"] = 1
+        for number in (1, 2):
+            await self.press(controller, "button_1", number)
         with (
             self.assertLogs("kasa_bot", "ERROR"),
             patch("kasa_bot.DEVICE_TIMEOUT", 0.05),
@@ -210,20 +308,48 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             ["turn_on", "turn_off", "turn_off", "turn_on", "turn_off"],
         )
         self.assertEqual(controller.total_seconds, 1)
+        self.assertEqual(controller.wait_seconds(), 0)
         self.assertNotIn("Recent activity", controller.status())
+
+    async def test_buttons_cannot_start_a_timer_while_off_is_unconfirmed(self):
+        self.settings.timer_mode = "extend"
+        controller = PlugBot(self.settings, self.plug, self.stop)
+        retrying, release = asyncio.Event(), asyncio.Event()
+
+        async def turn_off():
+            if self.plug.turn_off.await_count == 1:
+                raise KasaException("busy")
+            retrying.set()
+            await release.wait()
+
+        self.plug.turn_on.side_effect = KasaException("timeout")
+        self.plug.turn_off.side_effect = turn_off
+        await self.press(controller, "button_1")
+        with self.assertLogs("kasa_bot", "ERROR"):
+            async with self.running(controller):
+                await asyncio.wait_for(retrying.wait(), 1)
+                answer = await self.press(controller, "button_3")
+                self.assertIn("unavailable", answer["text"])
+                self.assertEqual(controller.wait_seconds(), 0)
+                self.assertTrue(controller.requests.empty())
+                release.set()
+                await asyncio.sleep(0)
+        self.plug.turn_on.assert_awaited_once()
+        self.assertFalse(controller.needs_off)
 
     async def test_stop_before_worker_starts_prevents_activation(self):
         controller = PlugBot(self.settings, self.plug, self.stop)
-        controller.requests.put_nowait(Request(1, 2, "User", 60))
+        await self.press(controller, "button_3")
         self.stop.set()
-        await asyncio.wait_for(controller.run(self.bot), 1)
+        with self.assertLogs("kasa_bot", "WARNING"):
+            await asyncio.wait_for(controller.run(self.bot), 1)
         await asyncio.wait_for(controller.requests.join(), 1)
         self.plug.turn_on.assert_not_awaited()
 
     async def test_stop_cancels_long_timer_and_discards_pending_work(self):
         controller = PlugBot(self.settings, self.plug, self.stop)
-        for _ in range(3):
-            controller.requests.put_nowait(Request(1, 2, "User", 60))
+        for number in range(3):
+            await self.press(controller, "button_3", number)
         active = asyncio.Event()
         self.bot.edit_message_text.side_effect = lambda **kwargs: active.set()
         with self.assertLogs("kasa_bot", "WARNING"):
@@ -244,9 +370,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             return b"photo"
 
         with patch("kasa_bot.capture_photo", capture):
-            await controller.button(
-                Update.de_json(update(1, "webcam-photo"), self.bot), self.context
-            )
+            await self.press(controller, "webcam-photo")
             async with self.running(controller):
                 await asyncio.wait_for(controller.requests.join(), 2)
         self.assertNotIn(threading.get_ident(), threads)
@@ -266,6 +390,18 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 self.fail("A bulb was selected for plug control.")
         self.plug.turn_off.assert_not_awaited()
         self.plug.disconnect.assert_awaited_once()
+
+    def test_timer_mode_defaults_to_queue_and_rejects_typos(self):
+        self.assertEqual(self.settings.timer_mode, "queue")
+        for mode in ["queue", "extend", "reject", "typo"]:
+            self.path.write_text(
+                f"[TELEGRAM]\nbot_token = 1:test\n[BOT]\ntimer_mode = {mode}\n"
+            )
+            if mode == "typo":
+                with self.assertRaisesRegex(ValueError, "timer_mode"):
+                    Settings(self.path)
+            else:
+                self.assertEqual(Settings(self.path).timer_mode, mode)
 
     def test_rejects_an_unbounded_queue(self):
         self.path.write_text("[TELEGRAM]\nbot_token = 1:test\n[BOT]\nqueue_size = 0\n")

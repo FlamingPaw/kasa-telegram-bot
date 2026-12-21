@@ -1,6 +1,6 @@
 # Kasa Telegram Bot
 
-Control one Kasa smart plug from Telegram. Tap a duration to queue a timed activation, or request a photo from an optional local webcam. The bot uses [python-kasa](https://github.com/python-kasa/python-kasa) for local device control and [python-telegram-bot](https://python-telegram-bot.org/) for long polling.
+Control one Kasa smart plug from Telegram. Tap a duration to switch the plug on, or request a photo from an optional local webcam. The bot uses [python-kasa](https://github.com/python-kasa/python-kasa) for local device control and [python-telegram-bot](https://python-telegram-bot.org/) for long polling.
 
 **Before connecting a load:** the bot switches the selected plug off at startup. Anyone who can interact with the bot can operate the plug, see shared activity and, if enabled, request photos. Only use it where this is appropriate. A power or network failure can prevent switch-off; do not rely on a software timer for safety.
 
@@ -22,10 +22,24 @@ For a server without a display, run `python kasa-telegram-bot.py --headless` ins
 ## Telegram controls
 
 - `/start` opens the controls without interrupting an active timer.
-- `/status` or **Refresh status** shows the bot's current operation, waiting count, completed on-time and recent activity.
+- `/status` or **Refresh status** shows the bot's last known operation, timer mode, remaining timer time, queue length, completed on-time and recent activity.
 - `/help` explains the controls. Existing duration and webcam buttons still work.
 
-The bot answers each accepted press with its position, including any active request. One worker runs timers and photos in arrival order. **512 requests can wait by default**, in addition to the active request. A full queue returns an alert instead of dropping existing work. Queueing keeps Telegram responsive; it does not shorten timers. For example, 100 two-second requests take at least 200 seconds to finish.
+### Choose how repeat presses work
+
+Set `timer_mode` under `[BOT]` in `config.ini` and restart. Existing configurations default to `queue`. Each press gets a reply without waiting for the plug or a previous timer.
+
+| Mode | What happens when a second press arrives | Example with a 5s timer and a 10s press at second 3 |
+| --- | --- | --- |
+| `queue` | Run each accepted press in order. Show its position and estimated wait immediately. | Wait about 2s, switch off, then run another 10s. |
+| `reject` | Alert the user if the bot is busy or has waiting work. | Switch off at second 5. No new timer. |
+| `extend` | Keep one timer. Use the later of its current deadline and the requested time from now. | Stay on continuously until second 13. |
+
+In `extend` mode, presses before the plug acknowledges switch-on use the longest requested duration. A shorter tap never cuts an existing timer short. Repeated extensions can keep the plug on indefinitely.
+
+The queue position counts the active request. Wait estimates include the remaining active timer and all timers ahead, rounded up to seconds. Switching, photos and network delays can add time. For example, 100 two-second requests in `queue` mode take at least 200 seconds. Choose `reject` or `extend` to avoid a backlog of separate timers.
+
+One worker handles the plug and photos. Photos always queue. By default, 512 requests can wait in addition to the active request. A full queue alerts the user and keeps existing work.
 
 Telegram status edits are combined during bursts. A delayed edit cannot extend a timer. If the plug does not acknowledge switch-off, the bot pauses the queue, rejects new work and retries switch-off. Check the plug manually if the problem persists.
 
@@ -54,6 +68,7 @@ resolution_height = 1080
 
 [BOT]
 time_label = Seconds
+timer_mode = queue
 queue_size = 512
 ```
 
@@ -65,4 +80,4 @@ Webcam capture is off by default. Set `enabled = true` and choose the local came
 
 ## Offline tests
 
-Run `python -m unittest discover -s tests -v`. The suite simulates 201 Telegram button presses across multiple polling batches, with a slow switch and a delayed Telegram edit. No token, plug or webcam is needed.
+Run `python -m unittest discover -s tests -v`. The suite covers all three timer modes, shutdown, switch failures and a burst of 201 Telegram presses across multiple polling batches with a slow switch and a delayed status edit. No token, plug or webcam is needed.

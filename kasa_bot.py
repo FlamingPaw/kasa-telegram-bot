@@ -2,14 +2,17 @@
 
 import asyncio
 import logging
+from asyncio import sleep
 from collections import deque
 from collections.abc import AsyncIterator, Callable
 from configparser import ConfigParser
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
+from math import ceil
 from pathlib import Path
 from threading import Event
+from time import monotonic
 
 from kasa import Credentials, Device, DeviceConfig, DeviceType, Discover, KasaException
 from kasa import TimeoutError as KasaTimeout
@@ -47,6 +50,8 @@ resolution_height = 1080
 
 [BOT]
 time_label = Seconds
+# queue, reject or extend
+timer_mode = queue
 queue_size = 512
 """
 
@@ -82,6 +87,9 @@ class Settings:
             for key in ("button_1", "button_2", "button_3")
         }
         self.label = config["BOT"]["time_label"]
+        self.timer_mode = config["BOT"]["timer_mode"].lower()
+        if self.timer_mode not in ("queue", "reject", "extend"):
+            raise ValueError("BOT.timer_mode must be queue, reject or extend.")
         self.queue_size = config.getint("BOT", "queue_size")
         if self.history_size < 0:
             raise ValueError("TELEGRAM.user_history cannot be negative.")
@@ -187,6 +195,8 @@ class PlugBot:
         self.pending_edits: set[tuple[int, int]] = set()
         self.history: deque[str] = deque(maxlen=settings.history_size)
         self.activity: str | None = None
+        self.pending_seconds = 0  # Includes a timer waiting for turn_on to finish.
+        self.deadline = 0.0
         self.total_seconds = 0
         self.needs_off = False
         self.stop = stop
@@ -203,13 +213,22 @@ class PlugBot:
             )
         self.keyboard = InlineKeyboardMarkup([timers, actions])
 
+    def wait_seconds(self) -> int:
+        return self.pending_seconds + max(0, ceil(self.deadline - monotonic()))
+
     def status(self) -> str:
         label = self.settings.label
         idle = "Off not confirmed. Queue paused; retrying." if self.needs_off else "Off"
+        wait = self.wait_seconds()
+        state = self.activity or idle
+        if self.deadline:
+            state += f" (~{wait - self.pending_seconds}s remaining)"
         lines = [
-            f"Plug: {self.activity or idle}",
+            f"Plug: {state}",
+            f"Timer mode: {self.settings.timer_mode}",
             f"Queue: {self.requests.qsize()}/{self.requests.maxsize} waiting",
-            f"On this session: {self.total_seconds} {label}",
+            f"All timers: ~{wait}s remaining",
+            f"On this session: {self.total_seconds:g} {label}",
         ]
         if self.last_error:
             lines.append(self.last_error)
@@ -260,18 +279,52 @@ class PlugBot:
             if sender.username
             else sender.full_name or "Unknown user"
         )
-        request = Request(message.chat_id, message.message_id, user, seconds)
         # Admit in update order before awaiting any network or hardware I/O.
+        mode = self.settings.timer_mode
+        busy = self.activity is not None or not self.requests.empty()
+        if seconds is not None and mode == "reject" and busy:
+            await query.answer("Busy. No timer added. Check /status.", show_alert=True)
+            return
+        if (
+            seconds is not None
+            and mode == "extend"
+            and (self.deadline or self.pending_seconds)
+        ):
+            if self.deadline:
+                self.deadline = max(self.deadline, monotonic() + seconds)
+                answer = f"One timer. ~{self.wait_seconds()}s remaining."
+            else:
+                # In extend mode there is at most one timer waiting to start.
+                self.pending_seconds = max(self.pending_seconds, seconds)
+                answer = f"One {self.pending_seconds}s timer will run when ready."
+            entry = f"{user} requested {seconds}s on the current timer."
+            self.history.append(entry)
+            logger.info("%s", entry)
+            self.refresh(message.chat_id, message.message_id)
+            await query.answer(answer)
+            return
+
+        wait = self.wait_seconds()
+        request = Request(message.chat_id, message.message_id, user, seconds)
         try:
             self.requests.put_nowait(request)
         except asyncio.QueueFull:
             await query.answer("Queue full. Try again later.", show_alert=True)
             return
+        self.pending_seconds += seconds or 0
         position = self.requests.qsize() + int(self.activity is not None)
         logger.info("%s queued %s at position %d.", user, query.data, position)
         if self.report:
             self.report(self.status())
-        await query.answer(f"Queued at position {position}. See /status for progress.")
+        estimate = f"~{wait}s"
+        if wait >= 60:
+            minutes, seconds_left = divmod(wait, 60)
+            estimate = f"~{minutes}m {seconds_left}s"
+        if self.settings.camera and position > 1:
+            estimate += " excluding photos"
+        await query.answer(
+            f"Queued at position {position}. Estimated wait: {estimate}."
+        )
 
     def refresh(self, chat_id: int, message_id: int) -> None:
         if self.report:
@@ -317,6 +370,17 @@ class PlugBot:
             await self.plug.turn_off()
         self.needs_off = False
 
+    async def turn_on(self, seconds: int) -> int:
+        self.needs_off = True  # Even a timed-out turn_on may have reached the plug.
+        try:
+            async with asyncio.timeout(DEVICE_TIMEOUT):
+                await self.plug.turn_on()
+        finally:
+            if self.settings.timer_mode == "extend":
+                seconds = self.pending_seconds
+            self.pending_seconds -= seconds
+        return seconds
+
     async def execute(self, request: Request, bot: Bot) -> None:
         if request.seconds is None:
             if not self.settings.camera:
@@ -330,21 +394,23 @@ class PlugBot:
             self.history.append(f"{request.user} took a photo.")
             return
 
-        # Even a timed-out turn_on may have reached the plug.
         self.activity = f"Turning on for {request.user}"
-        self.needs_off = True
         try:
-            async with asyncio.timeout(DEVICE_TIMEOUT):
-                await self.plug.turn_on()
-            self.activity = (
-                f"On for {request.seconds} {self.settings.label} by {request.user}"
-            )
+            seconds = await self.turn_on(request.seconds)
+            started = monotonic()
+            self.deadline = started + seconds
+            self.activity = f"On for {request.user}"
             self.refresh(request.chat_id, request.message_id)
-            await asyncio.sleep(request.seconds)
+            # A press can move the deadline later while this worker sleeps.
+            while (remaining := self.deadline - monotonic()) > 0:
+                await sleep(remaining)
+            elapsed = round(self.deadline - started, 3)
         finally:
+            self.deadline = 0.0
+            self.activity = "Turning off"
             await self.turn_off()
-        self.total_seconds += request.seconds
-        self.history.append(f"{request.user}: {request.seconds} {self.settings.label}")
+        self.total_seconds += elapsed
+        self.history.append(f"{request.user}: {elapsed:g} {self.settings.label}")
 
     async def process_requests(self, bot: Bot) -> None:
         while not self.stop.is_set():
@@ -388,6 +454,7 @@ class PlugBot:
                     worker.cancel()
                     editor.cancel()
         finally:
+            self.pending_seconds = 0
             if not self.requests.empty():
                 logger.warning(
                     "Discarding %d waiting requests on stop.", self.requests.qsize()
@@ -408,7 +475,9 @@ class PlugBot:
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if update.message:
         await update.message.reply_text(
-            "Use /start to choose a duration. Requests run one at a time, in order.\n"
+            "Use /start to choose a duration. Check the timer mode in /status.\n"
+            "Queue runs each tap in order. Reject skips taps while busy. "
+            "Extend keeps the later switch-off time.\n"
             "Use /status to see the plug, queue and recent activity.\n\n"
             "Created by @FlamingPaw & @ReknarSven\n"
             "https://github.com/FlamingPaw/kasa-telegram-bot"
