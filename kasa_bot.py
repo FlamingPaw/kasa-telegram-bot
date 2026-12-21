@@ -9,15 +9,16 @@ from configparser import ConfigParser
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
+from html import escape
 from math import ceil
 from pathlib import Path
 from threading import Event
-from time import monotonic
+from time import monotonic, time
 
 from kasa import Credentials, Device, DeviceConfig, DeviceType, Discover, KasaException
 from kasa import TimeoutError as KasaTimeout
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
-from telegram.constants import ChatType, MessageLimit
+from telegram.constants import ChatType, KeyboardButtonStyle, MessageLimit, ParseMode
 from telegram.error import BadRequest, RetryAfter, TelegramError
 from telegram.ext import (
     AIORateLimiter,
@@ -202,31 +203,55 @@ class PlugBot:
         self.stop = stop
         self.last_error = ""
 
+        unit = "s" if settings.label == "Seconds" else f" {settings.label}"
         timers = [
-            InlineKeyboardButton(f"{seconds} {settings.label}", callback_data=key)
+            InlineKeyboardButton(
+                f"⚡ {seconds}{unit}",
+                callback_data=key,
+                style=KeyboardButtonStyle.SUCCESS,
+            )
             for key, seconds in settings.buttons.items()
         ]
-        actions = [InlineKeyboardButton("Refresh status", callback_data="status")]
+        actions = [
+            InlineKeyboardButton(
+                "↻ Refresh status",
+                callback_data="status",
+                style=KeyboardButtonStyle.PRIMARY,
+            )
+        ]
         if settings.camera:
             actions.append(
-                InlineKeyboardButton("Webcam photo", callback_data="webcam-photo")
+                InlineKeyboardButton("📷 Webcam photo", callback_data="webcam-photo")
             )
         self.keyboard = InlineKeyboardMarkup([timers, actions])
 
     def wait_seconds(self) -> int:
         return self.pending_seconds + max(0, ceil(self.deadline - monotonic()))
 
-    def status(self) -> str:
+    def status(self, *, telegram: bool = False) -> str:
         label = self.settings.label
         idle = "Off not confirmed. Queue paused; retrying." if self.needs_off else "Off"
         wait = self.wait_seconds()
-        state = self.activity or idle
+        title = f"Plug: {self.activity or idle}"
+        if telegram:
+            icon = "⚪"
+            if self.deadline:
+                icon = "🟢"
+            elif self.activity:
+                icon = "🟠"
+            elif self.needs_off:
+                icon = "🔴"
+            title = f"{icon} <b>{escape(title)}</b>"
         if self.deadline:
-            state += f" (~{wait - self.pending_seconds}s remaining)"
+            when = f"in ~{wait - self.pending_seconds}s"
+            if telegram:
+                # Let Telegram show relative time without polling or per-second edits.
+                end = round(time() + self.deadline - monotonic())
+                when = f'<tg-time unix="{end}" format="r">{when}</tg-time>'
+            title += f"\nScheduled switch-off {when}"
+        waiting = f"{self.requests.qsize()}/{self.requests.maxsize}"
         lines = [
-            f"Plug: {state}",
-            f"Timer mode: {self.settings.timer_mode}",
-            f"Queue: {self.requests.qsize()}/{self.requests.maxsize} waiting",
+            f"Timer mode: {self.settings.timer_mode}  ·  {waiting} waiting",
             f"All timers: ~{wait}s remaining",
             f"On this session: {self.total_seconds:g} {label}",
         ]
@@ -234,11 +259,16 @@ class PlugBot:
             lines.append(self.last_error)
         if self.history:
             lines.extend(("", "Recent activity", *self.history))
-        return "\n".join(lines)[: MessageLimit.MAX_TEXT_LENGTH]
+        details = "\n".join(lines)[: MessageLimit.MAX_TEXT_LENGTH - len(title) - 1]
+        return title + "\n" + (escape(details) if telegram else details)
 
     async def menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         if update.message:
-            await update.message.reply_text(self.status(), reply_markup=self.keyboard)
+            await update.message.reply_text(
+                self.status(telegram=True),
+                parse_mode=ParseMode.HTML,
+                reply_markup=self.keyboard,
+            )
 
     async def button(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         query = update.callback_query
@@ -314,7 +344,9 @@ class PlugBot:
         self.pending_seconds += seconds or 0
         position = self.requests.qsize() + int(self.activity is not None)
         logger.info("%s queued %s at position %d.", user, query.data, position)
-        if self.report:
+        if self.deadline:
+            self.refresh(message.chat_id, message.message_id)
+        elif self.report:
             self.report(self.status())
         estimate = f"~{wait}s"
         if wait >= 60:
@@ -348,7 +380,8 @@ class PlugBot:
                 await bot.edit_message_text(
                     chat_id=target[0],
                     message_id=target[1],
-                    text=self.status(),
+                    text=self.status(telegram=True),
+                    parse_mode=ParseMode.HTML,
                     reply_markup=self.keyboard,
                 )
             except RetryAfter as exc:

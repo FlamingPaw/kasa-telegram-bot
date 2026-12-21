@@ -25,6 +25,8 @@ For a server without a display, run `python kasa-telegram-bot.py --headless` ins
 - `/status` or **Refresh status** shows the bot's last known operation, timer mode, remaining timer time, queue length, completed on-time and recent activity.
 - `/help` explains the controls. Existing duration and webcam buttons still work.
 
+The control panel uses green duration buttons, a blue refresh button and an optional webcam button. The status light shows off (white), on (green), switching or taking a photo (orange), or unconfirmed switch-off (red). The text also names each state. During an activation, Telegram can display the scheduled switch-off relative to your local time. Older clients can use the text estimate. Tap **Refresh status** for a new snapshot.
+
 ### Choose how repeat presses work
 
 Set `timer_mode` under `[BOT]` in `config.ini` and restart. Existing configurations default to `queue`. Each press gets a reply without waiting for the plug or a previous timer.

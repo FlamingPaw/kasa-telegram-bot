@@ -44,7 +44,7 @@ class OfflineTelegram:
         self.batches: asyncio.Queue[list[dict]] = asyncio.Queue()
         self.answers: asyncio.Queue[dict] = asyncio.Queue()
         self.replies: asyncio.Queue[dict] = asyncio.Queue()
-        self.edits: asyncio.Queue[str] = asyncio.Queue()
+        self.edits: asyncio.Queue[dict] = asyncio.Queue()
         self.allow_edits = asyncio.Event()
         self.drop_pending = False
 
@@ -67,7 +67,7 @@ class OfflineTelegram:
             self.replies.put_nowait(params)
             result = update(1, "/start")["message"]
         elif endpoint == "editMessageText":
-            self.edits.put_nowait(params["text"])
+            self.edits.put_nowait(params)
             await self.allow_edits.wait()
         elif endpoint == "deleteWebhook":
             self.drop_pending = params.get("drop_pending_updates")
@@ -162,6 +162,17 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 for _ in range(2):
                     reply = await api.replies.get()
                     self.assertIn("200/512 waiting", reply["text"])
+                    self.assertEqual(reply["parse_mode"], "HTML")
+                    timers, actions = reply["reply_markup"]["inline_keyboard"]
+                    self.assertEqual(
+                        [button["callback_data"] for button in timers],
+                        ["button_1", "button_2", "button_3"],
+                    )
+                    self.assertTrue(
+                        all(button["style"] == "success" for button in timers)
+                    )
+                    self.assertEqual(actions[0]["style"], "primary")
+                    self.assertEqual(actions[0]["callback_data"], "status")
                 self.assertEqual(calls, ["off", "on"])
 
                 with (
@@ -173,9 +184,13 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(
                     calls, ["off"] + [op for t in durations for op in ("on", t, "off")]
                 )
-                self.assertIn("On for", await api.edits.get())
+                active = await api.edits.get()
+                self.assertEqual(active["parse_mode"], "HTML")
+                self.assertIn("On for", active["text"])
+                self.assertIn('format="r"', active["text"])
                 api.allow_edits.set()
-                final = await api.edits.get()
+                final = (await api.edits.get())["text"]
+                self.assertNotIn("<tg-time", final)
                 self.assertIn("Plug: Off", final)
                 self.assertIn("0/512 waiting", final)
                 self.assertIn(f"On this session: {sum(durations)} Seconds", final)
@@ -186,23 +201,65 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 await task
         self.plug.disconnect.assert_awaited_once()
 
+    def test_panel_formats_the_deadline_and_keeps_names_and_history_literal(self):
+        self.settings.label = "A&B"
+        controller = PlugBot(self.settings, self.plug, self.stop)
+        controller.deadline = 105.0
+        controller.activity = "On for <Sam>"
+        controller.history.append("<Kim> & Lee")
+        with (
+            patch("kasa_bot.monotonic", return_value=100),
+            patch("kasa_bot.time", return_value=1800000000),
+        ):
+            panel = controller.status(telegram=True)
+            self.assertIn(
+                '<tg-time unix="1800000005" format="r">in ~5s</tg-time>', panel
+            )
+            self.assertIn("&lt;Sam&gt;", panel)
+            self.assertIn("&lt;Kim&gt; &amp; Lee", panel)
+            self.assertIn("A&amp;B", panel)
+            self.assertIn("On for <Sam>", controller.status())
+            self.assertNotIn("<tg-time", controller.status())
+
     async def test_queue_wait_uses_remaining_time_and_excludes_rejected_work(self):
         self.settings.queue_size = 1
         controller = PlugBot(self.settings, self.plug, self.stop)
         active = asyncio.Event()
         self.bot.edit_message_text.side_effect = lambda **kwargs: active.set()
-        with patch("kasa_bot.monotonic", return_value=100.0) as clock:
+        with (
+            patch("kasa_bot.monotonic", return_value=100.0) as clock,
+            self.assertLogs("kasa_bot", "WARNING"),
+        ):
             async with self.running(controller):
                 await self.press(controller, "button_3")
                 await asyncio.wait_for(active.wait(), 1)
+                active.clear()
                 clock.return_value += 3.25
                 answer = await self.press(controller, "button_2")
                 self.assertIn("~7s", answer["text"])
+                await asyncio.wait_for(active.wait(), 1)
+                panel = self.bot.edit_message_text.await_args.kwargs["text"]
+                self.assertIn("1/1 waiting", panel)
+                self.assertIn("~12s", panel)
                 self.assertIn(
                     "Queue full", (await self.press(controller, "button_3"))["text"]
                 )
                 self.assertIn("~12s", controller.status())
         self.assertEqual(controller.wait_seconds(), 0)
+
+    async def test_group_callback_uses_the_same_menu_and_keeps_the_chat_id(self):
+        self.settings.camera = (0, 640, 480)
+        controller = PlugBot(self.settings, self.plug, self.stop)
+        data = update(7, "button_1")
+        query = data["callback_query"]
+        query["message"]["chat"] = {"id": -1234, "type": "supergroup"}
+        query["from"]["username"] = "Alex"
+        await controller.button(Update.de_json(data, self.bot), self.context)
+        request = controller.requests.get_nowait()
+        self.assertEqual((request.chat_id, request.user), (-1234, "@Alex"))
+        self.assertEqual(
+            controller.keyboard.inline_keyboard[1][1].callback_data, "webcam-photo"
+        )
 
     async def test_reject_mode_covers_both_waiting_and_running_timers(self):
         self.settings.timer_mode = "reject"
