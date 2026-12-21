@@ -46,6 +46,7 @@ class OfflineTelegram:
         self.replies: asyncio.Queue[dict] = asyncio.Queue()
         self.edits: asyncio.Queue[str] = asyncio.Queue()
         self.allow_edits = asyncio.Event()
+        self.drop_pending = False
 
     async def request(self, url, method, request_data=None, **kwargs):
         params = request_data.parameters if request_data else {}
@@ -68,7 +69,9 @@ class OfflineTelegram:
         elif endpoint == "editMessageText":
             self.edits.put_nowait(params["text"])
             await self.allow_edits.wait()
-        elif endpoint not in ("deleteWebhook", "setMyCommands"):
+        elif endpoint == "deleteWebhook":
+            self.drop_pending = params.get("drop_pending_updates")
+        elif endpoint != "setMyCommands":
             raise AssertionError(f"Unexpected Telegram call: {endpoint}")
         return 200, json.dumps({"ok": True, "result": result}).encode()
 
@@ -90,7 +93,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     @asynccontextmanager
     async def running(self, controller):
-        task = asyncio.create_task(controller.run(self.bot, self.stop))
+        task = asyncio.create_task(controller.run(self.bot))
         try:
             yield
         finally:
@@ -133,6 +136,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             try:
                 api.batches.put_nowait([update(1, buttons[0])])
                 await started.wait()
+                self.assertTrue(api.drop_pending)
                 for start in (1, 101):
                     api.batches.put_nowait(
                         [update(i + 1, buttons[i]) for i in range(start, start + 100)]
@@ -168,7 +172,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_queue_and_stale_buttons_are_answered_without_extra_work(self):
         self.settings.queue_size = 1
-        controller = PlugBot(self.settings, self.plug)
+        controller = PlugBot(self.settings, self.plug, self.stop)
         for i, data in enumerate(
             ["button_1", "button_2", "webcam-photo", "invalid", "status"], 1
         ):
@@ -185,7 +189,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_request_retries_off_before_the_next_activation(self):
         self.settings.history_size = 0
-        controller = PlugBot(self.settings, self.plug)
+        controller = PlugBot(self.settings, self.plug, self.stop)
 
         async def turn_on():
             if self.plug.turn_on.await_count == 1:
@@ -208,8 +212,16 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(controller.total_seconds, 1)
         self.assertNotIn("Recent activity", controller.status())
 
+    async def test_stop_before_worker_starts_prevents_activation(self):
+        controller = PlugBot(self.settings, self.plug, self.stop)
+        controller.requests.put_nowait(Request(1, 2, "User", 60))
+        self.stop.set()
+        await asyncio.wait_for(controller.run(self.bot), 1)
+        await asyncio.wait_for(controller.requests.join(), 1)
+        self.plug.turn_on.assert_not_awaited()
+
     async def test_stop_cancels_long_timer_and_discards_pending_work(self):
-        controller = PlugBot(self.settings, self.plug)
+        controller = PlugBot(self.settings, self.plug, self.stop)
         for _ in range(3):
             controller.requests.put_nowait(Request(1, 2, "User", 60))
         active = asyncio.Event()
@@ -224,7 +236,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_photo_uses_a_thread_and_no_plug_timer(self):
         self.settings.camera = (0, 640, 480)
-        controller = PlugBot(self.settings, self.plug)
+        controller = PlugBot(self.settings, self.plug, self.stop)
         threads = []
 
         def capture(*args):

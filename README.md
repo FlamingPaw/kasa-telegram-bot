@@ -29,7 +29,7 @@ The bot answers each accepted press with its position, including any active requ
 
 Telegram status edits are combined during bursts. A delayed edit cannot extend a timer. If the plug does not acknowledge switch-off, the bot pauses the queue, rejects new work and retries switch-off. Check the plug manually if the problem persists.
 
-**Stop**, closing the window or pressing Ctrl+C in headless mode interrupts the active timer and attempts to turn the plug off. Waiting requests and session history are in memory only and are discarded on stop.
+**Stop**, closing the window or pressing Ctrl+C in headless mode interrupts the active timer and attempts to turn the plug off. Stopping clears the queue and session history. Each start also discards pending Telegram updates so an old press cannot switch the plug on after a restart. Wait for the bot to report that it is ready before sending commands.
 
 ## Configuration
 

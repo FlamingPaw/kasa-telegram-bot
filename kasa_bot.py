@@ -174,6 +174,7 @@ class PlugBot:
         self,
         settings: Settings,
         plug: Device,
+        stop: Event,
         report: Callable[[str], None] | None = None,
     ):
         self.settings = settings
@@ -188,7 +189,7 @@ class PlugBot:
         self.activity: str | None = None
         self.total_seconds = 0
         self.needs_off = False
-        self.stopping = False
+        self.stop = stop
         self.last_error = ""
 
         timers = [
@@ -247,7 +248,7 @@ class PlugBot:
                 "This button is unavailable. Open /start.", show_alert=True
             )
             return
-        if self.stopping or (self.needs_off and not self.activity):
+        if self.stop.is_set() or (self.needs_off and not self.activity):
             await query.answer(
                 "The plug is unavailable. Check /status.", show_alert=True
             )
@@ -346,9 +347,11 @@ class PlugBot:
         self.history.append(f"{request.user}: {request.seconds} {self.settings.label}")
 
     async def process_requests(self, bot: Bot) -> None:
-        while not self.stopping:
+        while not self.stop.is_set():
             request = await self.requests.get()
             try:
+                if self.stop.is_set():
+                    return
                 await self.execute(request, bot)
                 self.last_error = ""
                 logger.info("Completed request from %s.", request.user)
@@ -360,7 +363,7 @@ class PlugBot:
                 self.requests.task_done()
                 self.refresh(request.chat_id, request.message_id)
 
-            while self.needs_off and not self.stopping:
+            while self.needs_off and not self.stop.is_set():
                 try:
                     await self.turn_off()
                 except (KasaException, OSError) as exc:
@@ -371,7 +374,7 @@ class PlugBot:
                 else:
                     self.refresh(request.chat_id, request.message_id)
 
-    async def run(self, bot: Bot, stop: Event) -> None:
+    async def run(self, bot: Bot) -> None:
         if self.report:
             self.report(self.status())
         try:
@@ -379,10 +382,9 @@ class PlugBot:
                 worker = tasks.create_task(self.process_requests(bot))
                 editor = tasks.create_task(self.edit_menus(bot))
                 try:
-                    await asyncio.to_thread(stop.wait)
+                    await asyncio.to_thread(self.stop.wait)
                 finally:
-                    self.stopping = True
-                    stop.set()
+                    self.stop.set()
                     worker.cancel()
                     editor.cancel()
         finally:
@@ -429,7 +431,7 @@ async def serve(stop: Event, report: Callable[[str], None] | None = None) -> Non
     async with app, connected_plug(settings) as plug:
         if stop.is_set():
             return
-        controller = PlugBot(settings, plug, report)
+        controller = PlugBot(settings, plug, stop, report)
         app.add_handler(CommandHandler(["start", "status"], controller.menu))
         app.add_handler(CommandHandler("help", help_command))
         app.add_handler(CallbackQueryHandler(controller.button))
@@ -444,15 +446,18 @@ async def serve(stop: Event, report: Callable[[str], None] | None = None) -> Non
             )
         except TelegramError as exc:
             logger.warning("Could not update the Telegram command menu: %s", exc)
+        if stop.is_set():
+            return
         updater = app.updater
         assert updater is not None
         await app.start()
         try:
             await updater.start_polling(
-                allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY]
+                allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY],
+                drop_pending_updates=True,
             )
             logger.info("Ready. Listening for Telegram requests.")
-            await controller.run(app.bot, stop)
+            await controller.run(app.bot)
         finally:
             try:
                 if updater.running:
